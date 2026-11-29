@@ -51,6 +51,23 @@ class UserProfile {
 
 class UserProfileService {
   static const _key = 'user_profile';
+  // When each item was last added or removed, so sync can't bring back
+  // something deleted or edited here. Newest change wins.
+  static const _changesKey = 'user_profile_changes';
+
+  static String _coreId(String text) => 'core|$text';
+  static String _noteId(ProfileNote n) => 'note|${n.timestamp.toIso8601String()}|${n.text}';
+
+  Map<String, dynamic> readChanges() {
+    final raw = html.window.localStorage[_changesKey];
+    return raw == null ? <String, dynamic>{} : jsonDecode(raw) as Map<String, dynamic>;
+  }
+
+  void _mark(String id, {required bool removed}) {
+    final changes = readChanges();
+    changes[id] = {'at': DateTime.now().toUtc().toIso8601String(), 'removed': removed};
+    html.window.localStorage[_changesKey] = jsonEncode(changes);
+  }
 
   /// Small enough that both Core and Notes together stay cheap to include
   /// in every single call, regardless of which agent or topic.
@@ -68,6 +85,7 @@ class UserProfileService {
 
   Future<void> addCore(String text) async {
     final p = await read();
+    _mark(_coreId(text), removed: false);
     await _write(UserProfile(core: [...p.core, text], notes: p.notes));
   }
 
@@ -75,6 +93,8 @@ class UserProfileService {
     final p = await read();
     if (index < 0 || index >= p.core.length) return;
     final updated = [...p.core];
+    _mark(_coreId(updated[index]), removed: true);
+    _mark(_coreId(text), removed: false);
     updated[index] = text;
     await _write(UserProfile(core: updated, notes: p.notes));
   }
@@ -82,6 +102,7 @@ class UserProfileService {
   Future<void> removeCore(int index) async {
     final p = await read();
     if (index < 0 || index >= p.core.length) return;
+    _mark(_coreId(p.core[index]), removed: true);
     final updated = [...p.core]..removeAt(index);
     await _write(UserProfile(core: updated, notes: p.notes));
   }
@@ -99,13 +120,16 @@ class UserProfileService {
     final p = await read();
     if (index < 0 || index >= p.notes.length) return;
     final updated = [...p.notes];
+    _mark(_noteId(updated[index]), removed: true);
     updated[index] = ProfileNote(text: text, timestamp: updated[index].timestamp);
+    _mark(_noteId(updated[index]), removed: false);
     await _write(UserProfile(core: p.core, notes: updated));
   }
 
   Future<void> removeNote(int index) async {
     final p = await read();
     if (index < 0 || index >= p.notes.length) return;
+    _mark(_noteId(p.notes[index]), removed: true);
     final updated = [...p.notes]..removeAt(index);
     await _write(UserProfile(core: p.core, notes: updated));
   }
@@ -117,6 +141,8 @@ class UserProfileService {
     final p = await read();
     if (index < 0 || index >= p.notes.length) return;
     final note = p.notes[index];
+    _mark(_noteId(note), removed: true);
+    _mark(_coreId(note.text), removed: false);
     final updatedNotes = [...p.notes]..removeAt(index);
     await _write(UserProfile(core: [...p.core, note.text], notes: updatedNotes));
   }
@@ -126,7 +152,17 @@ class UserProfileService {
   /// to the most recent [notesCap] afterward. Re-reads local immediately
   /// before writing, same race-safety pattern as
   /// ConversationLogService.mergeWithRemote.
-  Future<UserProfile> mergeWithRemote(UserProfile remote) async {
+  Future<UserProfile> mergeWithRemote(
+      UserProfile remote, Map<String, dynamic> remoteChanges) async {
+    final changes = readChanges();
+    remoteChanges.forEach((id, value) {
+      final mine = changes[id];
+      if (mine == null || (value['at'] as String).compareTo(mine['at'] as String) > 0) {
+        changes[id] = value;
+      }
+    });
+    html.window.localStorage[_changesKey] = jsonEncode(changes);
+    bool removed(String id) => changes[id]?['removed'] == true;
     final local = await read();
     final core = <String>{...local.core, ...remote.core};
     final noteMap = <String, ProfileNote>{};
@@ -138,6 +174,8 @@ class UserProfileService {
     for (final n in justBeforeWrite.notes) {
       noteMap['${n.timestamp.toIso8601String()}|${n.text}'] = n;
     }
+    core.removeWhere((text) => removed(_coreId(text)));
+    noteMap.removeWhere((_, n) => removed(_noteId(n)));
     var notes = noteMap.values.toList()..sort((a, b) => a.timestamp.compareTo(b.timestamp));
     if (notes.length > notesCap) {
       notes = notes.sublist(notes.length - notesCap);

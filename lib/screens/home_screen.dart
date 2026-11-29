@@ -67,7 +67,7 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _loadProfile();
-    _syncOnStartup();
+    _runSync();
   }
 
   @override
@@ -125,50 +125,38 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) setState(() => _profile = p);
   }
 
-  /// Pulls whatever the cloud has, merges it with what's already local
-  /// (never destructive -- entries only ever combine, never overwrite),
-  /// and pushes the merged result back so both devices converge. No-op
-  /// if sync hasn't been set up. Best-effort: SyncService swallows its
-  /// own errors, so this never blocks the app from working offline.
-  Future<void> _syncOnStartup() async {
-    final remote = await _sync.pull();
-    if (remote == null) return;
-    await _conversationLog.mergeWithRemote(remote.entries);
-    await _profileService.mergeWithRemote(remote.profile);
-    await _loadProfile();
-    await _syncPush(); // routed through the same chain as post-turn pushes
+  /// Downloads, merges and uploads (see SyncService.sync). No-op when not
+  /// signed in. Never blocks the app from working with local storage.
+  Future<bool> _runSync() async {
+    if (!SyncService.isSignedIn) return false;
+    final ok = await _sync.sync(_conversationLog, _profileService);
+    await _loadProfile(); // also refreshes the cloud icon
+    return ok;
   }
 
-  // Chains pushes so they always complete in the order they were queued --
-  // otherwise sending several messages quickly fires several background
-  // pushes that can finish out of order, and an earlier one (with fewer
-  // entries) landing last would leave the cloud copy smaller than what's
-  // actually on this device.
-  Future<void> _pushChain = Future.value();
-
-  Future<void> _syncPush() {
-    _pushChain = _pushChain.then((_) async {
-      await _sync.push(await _conversationLog.readAll(), await _profileService.read());
-    });
-    return _pushChain;
-  }
-
-  /// Manual pull-merge-push, since sync otherwise only pulls on app
-  /// launch -- the other device's messages don't show up here until
-  /// then. Also re-displays the current topic in case sync just brought
-  /// in a newer exchange than what's on screen.
+  /// Manual sync, for picking up another device's messages without
+  /// relaunching. Reports success only if the sync really succeeded.
   Future<void> _syncNow() async {
     if (_syncing) return;
     setState(() => _syncing = true);
     try {
-      await _syncOnStartup();
-      if (_selectedAgent != null) await _switchTopic(_selectedAgent);
+      final ok = await _runSync();
+      if (ok && _selectedAgent != null) await _switchTopic(_selectedAgent);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Synced')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(ok ? 'Synced' : 'Sync failed: ${_sync.lastError}')),
+        );
       }
     } finally {
       if (mounted) setState(() => _syncing = false);
     }
+  }
+
+  Future<void> _openSyncSettings() async {
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => const SyncSettingsScreen(),
+    ));
+    await _loadProfile();
   }
 
   /// Switching topics shows that topic's own last exchange if it has one,
@@ -214,7 +202,7 @@ class _HomeScreenState extends State<HomeScreen> {
         text: CrisisBackstop.resourceMessage,
         agent: 'SENTINEL',
       ));
-      unawaited(_syncPush());
+      unawaited(_runSync());
       _controller.clear();
       return;
     }
@@ -251,7 +239,7 @@ class _HomeScreenState extends State<HomeScreen> {
           text: CrisisBackstop.resourceMessage,
           agent: 'SENTINEL',
         ));
-        unawaited(_syncPush());
+        unawaited(_runSync());
       } else {
         // Keyed by the topic the user actually picked, when they picked
         // one -- not by whatever agent the model itself self-reported,
@@ -290,7 +278,7 @@ class _HomeScreenState extends State<HomeScreen> {
           await _profileService.addNote(note);
           await _loadProfile();
         }
-        unawaited(_syncPush());
+        unawaited(_runSync());
       }
       // Only clear the input once the message actually made it out --
       // on failure below, leave it in the box so the user can just hit
@@ -436,11 +424,7 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           ),
           GestureDetector(
-            onLongPress: () {
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => const SyncSettingsScreen(),
-              ));
-            },
+            onLongPress: _openSyncSettings,
             child: IconButton(
               icon: _syncing
                   ? const SizedBox(
@@ -448,7 +432,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       height: 20,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Icon(SyncService.isConfigured ? Icons.cloud_done_outlined : Icons.cloud_sync_outlined),
+                  : Icon(SyncService.isSignedIn ? Icons.cloud_done_outlined : Icons.cloud_sync_outlined),
               // No `tooltip:` here deliberately -- IconButton wires that
               // to its own internal long-press-to-show gesture on touch
               // devices, which was winning the gesture arena over the
@@ -456,12 +440,10 @@ class _HomeScreenState extends State<HomeScreen> {
               // entirely, so holding the icon showed the tooltip text
               // instead of ever opening Settings.
               onPressed: () {
-                if (SyncService.isConfigured) {
+                if (SyncService.isSignedIn) {
                   _syncNow();
                 } else {
-                  Navigator.of(context).push(MaterialPageRoute(
-                    builder: (_) => const SyncSettingsScreen(),
-                  ));
+                  _openSyncSettings();
                 }
               },
             ),

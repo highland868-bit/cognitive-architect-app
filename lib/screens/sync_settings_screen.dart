@@ -1,11 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../services/conversation_log_service.dart';
 import '../services/sync_service.dart';
 import '../services/user_profile_service.dart';
 
-/// Enter the same passphrase on every device to link them -- it's never
-/// sent anywhere itself, only used locally to derive the (obscured, not
-/// truly secret) Firestore document path this device reads and writes.
+/// Sign in once on each device; the app stays signed in until Sign out.
 class SyncSettingsScreen extends StatefulWidget {
   const SyncSettingsScreen({super.key});
 
@@ -14,100 +13,131 @@ class SyncSettingsScreen extends StatefulWidget {
 }
 
 class _SyncSettingsScreenState extends State<SyncSettingsScreen> {
-  final _controller = TextEditingController(text: SyncService.passphrase ?? '');
+  final _email = TextEditingController();
+  final _password = TextEditingController();
   final _sync = SyncService();
   final _log = ConversationLogService();
   final _profileService = UserProfileService();
   bool _busy = false;
   String? _status;
 
-  Future<void> _save() async {
-    final value = _controller.text.trim();
-    if (value.isEmpty) return;
+  @override
+  void dispose() {
+    _email.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<String> _runSync() async {
+    final ok = await _sync.sync(_log, _profileService);
+    if (!ok) return 'Sync failed: ${_sync.lastError}';
+    final count = (await _log.readAll()).length;
+    return 'Synced. $count messages on this device.';
+  }
+
+  Future<void> _signIn() async {
+    final email = _email.text.trim();
+    final password = _password.text;
+    if (_busy || email.isEmpty || password.isEmpty) return;
     setState(() {
       _busy = true;
       _status = null;
     });
-    SyncService.setPassphrase(value);
-    try {
-      final remote = await _sync.pull();
-      if (remote == null && _sync.lastError != null) {
-        // pull() failed outright (network/parse/auth) rather than there
-        // genuinely being nothing to pull yet -- surface that distinctly,
-        // since silently falling back to local-only here is exactly what
-        // made this kind of failure invisible before.
-        setState(() => _status = 'Sync ID: ${_sync.docId}. Pull failed: ${_sync.lastError}');
-        return;
-      }
-      final mergedEntries =
-          remote == null ? await _log.readAll() : await _log.mergeWithRemote(remote.entries);
-      final mergedProfile = remote == null
-          ? await _profileService.read()
-          : await _profileService.mergeWithRemote(remote.profile);
-      await _sync.push(mergedEntries, mergedProfile);
-      final pushError = _sync.lastError;
-      setState(() => _status = pushError != null
-          ? 'Pulled OK (${mergedEntries.length} total), but push failed: $pushError'
-          : 'Linked. ${mergedEntries.length} messages synced. Sync ID: ${_sync.docId} '
-              '-- this should match exactly on every linked device.');
-    } catch (e) {
-      setState(() => _status = 'Saved locally, but sync failed: $e');
-    } finally {
-      setState(() => _busy = false);
+    var status = await _sync.signIn(email, password);
+    if (status == null) {
+      TextInput.finishAutofillContext();
+      _password.clear();
+      status = await _runSync();
     }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = status;
+    });
   }
+
+  Future<void> _syncNow() async {
+    setState(() {
+      _busy = true;
+      _status = null;
+    });
+    final status = await _runSync();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = status;
+    });
+  }
+
+  List<Widget> _signInForm() => [
+        const Text(
+          'Sign in to sync your chats and profile across your devices. '
+          'You will stay signed in on this device until you sign out.',
+        ),
+        const SizedBox(height: 16),
+        AutofillGroup(
+          child: Column(
+            children: [
+              TextField(
+                controller: _email,
+                decoration: const InputDecoration(labelText: 'Email', border: OutlineInputBorder()),
+                keyboardType: TextInputType.emailAddress,
+                autofillHints: const [AutofillHints.username],
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _password,
+                decoration: const InputDecoration(labelText: 'Password', border: OutlineInputBorder()),
+                obscureText: true,
+                autofillHints: const [AutofillHints.password],
+                autocorrect: false,
+                enableSuggestions: false,
+                onSubmitted: (_) => _signIn(),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        ElevatedButton(onPressed: _busy ? null : _signIn, child: const Text('Sign in & sync')),
+      ];
+
+  List<Widget> _signedInView() => [
+        Text('Signed in as ${SyncService.email}'),
+        const SizedBox(height: 8),
+        SelectableText('User UID: ${SyncService.uid}'),
+        const SizedBox(height: 16),
+        ElevatedButton(onPressed: _busy ? null : _syncNow, child: const Text('Sync now')),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  SyncService.signOut();
+                  setState(() => _status = 'Signed out. Chats on this device were not deleted.');
+                },
+          child: const Text('Sign out'),
+        ),
+      ];
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Sync across devices')),
-      body: Padding(
+      body: ListView(
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Enter the same passphrase on every device to link their chat '
-              'history together. Anyone who has this exact phrase and knows '
-              'where to look could read the linked data -- pick something '
-              'only you would guess, not a real password you reuse.',
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _controller,
-              decoration: const InputDecoration(
-                labelText: 'Sync passphrase',
-                border: OutlineInputBorder(),
-              ),
-              obscureText: true,
-              // Explicit, not left to platform defaults: the passphrase is
-              // hashed byte-for-byte into the Firestore doc path, so any
-              // difference between devices in auto-capitalization or
-              // autocorrect -- a very real risk on mobile keyboards --
-              // silently points them at two different documents.
-              textCapitalization: TextCapitalization.none,
-              autocorrect: false,
-              enableSuggestions: false,
-            ),
+        children: [
+          ...(SyncService.isSignedIn ? _signedInView() : _signInForm()),
+          if (_busy) ...[
             const SizedBox(height: 12),
-            ElevatedButton(
-              onPressed: _busy ? null : _save,
-              child: _busy ? const CircularProgressIndicator() : const Text('Save & sync now'),
-            ),
-            if (SyncService.isConfigured) ...[
-              const SizedBox(height: 12),
-              Text(
-                'Current sync ID: ${_sync.docId} -- compare this on each '
-                'device to confirm they\'re actually linked to the same data.',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-            if (_status != null) ...[
-              const SizedBox(height: 12),
-              Text(_status!),
-            ],
+            const Center(child: CircularProgressIndicator()),
           ],
-        ),
+          if (_status != null) ...[
+            const SizedBox(height: 12),
+            SelectableText(_status!),
+          ],
+        ],
       ),
     );
   }

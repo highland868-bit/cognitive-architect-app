@@ -12,6 +12,7 @@ class CrisisBackstop {
     'suicide',
     'suicidal',
     "don't want to be here",
+    'dont want to be here',
     'not worth living',
     'want to die',
     'hurt myself',
@@ -24,7 +25,8 @@ class CrisisBackstop {
   /// Returns true if the input contains language that should hard-stop
   /// the normal agent pipeline, regardless of what the model returns.
   static bool check(String input) {
-    final lower = input.toLowerCase();
+    // iPhones type curly apostrophes by default; treat them as straight ones.
+    final lower = input.toLowerCase().replaceAll(RegExp('[\u2018\u2019\u02BC\u2032]'), "'");
     return _flagPhrases.any((phrase) => lower.contains(phrase));
   }
 
@@ -33,5 +35,6 @@ class CrisisBackstop {
       "a reframe past you right now. If you're in the US, the 988 Suicide "
       "& Crisis Lifeline (call or text 988) is available 24/7. Outside "
       "the US, please look up your local crisis line. Consider reaching "
-      "a person you trust, or emergency services, right now.";
+      "a person you trust right now. If you are in immediate danger, "
+      "call 911 (in the US) or your local emergency number.";
 }
