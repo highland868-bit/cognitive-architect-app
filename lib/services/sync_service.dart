@@ -5,27 +5,19 @@ import 'dart:convert';
 import 'dart:html' as html;
 import 'package:http/http.dart' as http;
 import 'conversation_log_service.dart';
+import 'sync_chunker.dart';
 import 'user_profile_service.dart';
-
-/// The cloud copy. [updateTime] is Firestore's version stamp, used to avoid
-/// overwriting a newer copy written by another device.
-class SyncPullResult {
-  final List<ConversationEntry> entries;
-  final UserProfile profile;
-  final Map<String, dynamic> profileChanges;
-  final String updateTime;
-  SyncPullResult({
-    required this.entries,
-    required this.profile,
-    required this.profileChanges,
-    required this.updateTime,
-  });
-}
 
 /// Syncs the conversation log and profile through Firestore's REST API,
 /// using Firebase email/password sign-in. The cloud document is named after
 /// the signed-in user's UID, and the Firestore security rules must restrict
 /// it to that UID -- the rules, not this code, are what protect the data.
+///
+/// Firestore caps each record at about 1 MB, so the history is split:
+///   sync_conversation_log/{uid}              profile and version stamp
+///   sync_conversation_log/{uid}/chunks/{id}  chat history (see sync_chunker)
+/// All changes are saved in one commit: either every record is written or
+/// none is. The rules must cover the chunks subcollection too.
 ///
 /// Stays signed in: the refresh token is kept in this browser's
 /// localStorage. The password is never stored.
@@ -141,8 +133,8 @@ class SyncService {
     return resp;
   }
 
-  String get _docUrl =>
-      'https://firestore.googleapis.com/v1/projects/$_projectId/databases/(default)/documents/sync_conversation_log/$uid';
+  static const _api = 'https://firestore.googleapis.com/v1';
+  static const _database = 'projects/$_projectId/databases/(default)/documents';
 
   /// Download, merge, then upload. Returns true only if all of it worked;
   /// otherwise [lastError] says why.
@@ -160,35 +152,73 @@ class SyncService {
     try {
       // Retried in case another device uploads between our download and upload.
       for (var attempt = 0; attempt < 3; attempt++) {
-        final url = _docUrl;
-        final got = await _authorized((h) => http.get(Uri.parse(url), headers: h));
-        SyncPullResult? remote;
+        final name = '$_database/sync_conversation_log/$uid';
+
+        // The main record is read first. Every upload rewrites it, so if
+        // another device saves after this point, our commit is rejected.
+        final got = await _authorized((h) => http.get(Uri.parse('$_api/$name'), headers: h));
+        Map<String, dynamic>? main;
         if (got.statusCode == 200) {
-          remote = _parse(got.body);
+          main = jsonDecode(got.body) as Map<String, dynamic>;
         } else if (got.statusCode != 404) {
           // 404 just means nothing has been uploaded yet.
           lastError = 'Download failed (HTTP ${got.statusCode}): ${_errorCode(got.body)}';
           return false;
         }
-        if (remote != null) {
-          await log.mergeWithRemote(remote.entries);
-          await profiles.mergeWithRemote(remote.profile, remote.profileChanges);
+        final remoteChunks = await _downloadChunks(name);
+        if (remoteChunks == null) return false;
+
+        String? field(String key) => main?['fields']?[key]?['stringValue'] as String?;
+        // 'data' is the old single-record history. It is merged here and
+        // dropped by the same commit that saves the split copy.
+        final legacy = field('data');
+        final remoteEntries = <ConversationEntry>[
+          for (final json in [if (legacy != null) legacy, ...remoteChunks.values])
+            for (final e in jsonDecode(json) as List<dynamic>)
+              ConversationEntry.fromJson(e as Map<String, dynamic>),
+        ];
+        if (remoteEntries.isNotEmpty) await log.mergeWithRemote(remoteEntries);
+        final profile = field('profile');
+        if (profile != null) {
+          final changes = field('profileChanges');
+          await profiles.mergeWithRemote(
+            UserProfile.fromJson(jsonDecode(profile) as Map<String, dynamic>),
+            changes == null ? <String, dynamic>{} : jsonDecode(changes) as Map<String, dynamic>,
+          );
         }
 
-        final entries = await log.readAll();
-        final body = jsonEncode({
-          'fields': {
-            'data': {'stringValue': jsonEncode(entries.map((e) => e.toJson()).toList())},
-            'profile': {'stringValue': jsonEncode((await profiles.read()).toJson())},
-            'profileChanges': {'stringValue': jsonEncode(profiles.readChanges())},
-            'updatedAt': {'timestampValue': DateTime.now().toUtc().toIso8601String()},
+        final chunks = splitIntoChunks([for (final e in await log.readAll()) e.toJson()]);
+        final writes = <Map<String, dynamic>>[
+          // Only new or changed records are uploaded.
+          for (final chunk in chunks.entries)
+            if (remoteChunks[chunk.key] != chunk.value)
+              {
+                'update': {
+                  'name': '$name/chunks/${chunk.key}',
+                  'fields': {
+                    'data': {'stringValue': chunk.value},
+                  },
+                },
+              },
+          {
+            'update': {
+              'name': name,
+              'fields': {
+                'profile': {'stringValue': jsonEncode((await profiles.read()).toJson())},
+                'profileChanges': {'stringValue': jsonEncode(profiles.readChanges())},
+                'updatedAt': {'timestampValue': DateTime.now().toUtc().toIso8601String()},
+              },
+            },
+            'currentDocument':
+                main == null ? {'exists': false} : {'updateTime': main['updateTime']},
           },
-        });
-        final precondition = remote == null
-            ? 'currentDocument.exists=false'
-            : 'currentDocument.updateTime=${Uri.encodeQueryComponent(remote.updateTime)}';
-        final sent = await _authorized(
-            (h) => http.patch(Uri.parse('$url?$precondition'), headers: h, body: body));
+        ];
+        final body = jsonEncode({'writes': writes});
+        final sent = await _authorized((h) => http.post(
+              Uri.parse('$_api/$_database:commit'),
+              headers: {...h, 'content-type': 'application/json'},
+              body: body,
+            ));
         if (sent.statusCode == 200) {
           lastError = null;
           return true;
@@ -204,24 +234,26 @@ class SyncService {
     }
   }
 
-  SyncPullResult _parse(String body) {
-    final doc = jsonDecode(body) as Map<String, dynamic>;
-    String? field(String name) => doc['fields']?[name]?['stringValue'] as String?;
-    final data = field('data');
-    final profile = field('profile');
-    final changes = field('profileChanges');
-    return SyncPullResult(
-      entries: data == null
-          ? []
-          : (jsonDecode(data) as List<dynamic>)
-              .map((e) => ConversationEntry.fromJson(e as Map<String, dynamic>))
-              .toList(),
-      profile: profile == null
-          ? UserProfile.empty()
-          : UserProfile.fromJson(jsonDecode(profile) as Map<String, dynamic>),
-      profileChanges:
-          changes == null ? <String, dynamic>{} : jsonDecode(changes) as Map<String, dynamic>,
-      updateTime: doc['updateTime'] as String,
-    );
+  /// All history records, by ID. Returns null (and sets [lastError]) if any
+  /// page fails, so a partial download is never treated as complete.
+  Future<Map<String, String>?> _downloadChunks(String name) async {
+    final chunks = <String, String>{};
+    String? pageToken;
+    do {
+      var url = '$_api/$name/chunks?pageSize=100';
+      if (pageToken != null) url += '&pageToken=${Uri.encodeQueryComponent(pageToken)}';
+      final resp = await _authorized((h) => http.get(Uri.parse(url), headers: h));
+      if (resp.statusCode != 200) {
+        lastError = 'Download failed (HTTP ${resp.statusCode}): ${_errorCode(resp.body)}';
+        return null;
+      }
+      final page = jsonDecode(resp.body) as Map<String, dynamic>;
+      for (final doc in page['documents'] as List<dynamic>? ?? const []) {
+        final data = doc['fields']?['data']?['stringValue'] as String?;
+        if (data != null) chunks[(doc['name'] as String).split('/').last] = data;
+      }
+      pageToken = page['nextPageToken'] as String?;
+    } while (pageToken != null);
+    return chunks;
   }
 }
