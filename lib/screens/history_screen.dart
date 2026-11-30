@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import '../services/conversation_log_service.dart';
+import '../services/file_saver.dart';
+import '../services/history_export.dart';
+import '../services/user_profile_service.dart';
 import '../widgets/agent_drawer.dart';
 import '../widgets/conversation_turn_tile.dart';
 
@@ -13,6 +16,46 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   final _log = ConversationLogService();
   late final Future<List<ConversationEntry>> _entries = _log.readAll();
+  bool _exporting = false;
+
+  /// Saves this device's chats and current profile notes as a text file.
+  /// Reads only local storage: iPhone allows the share sheet only right
+  /// after a tap, so nothing slow (like a sync) can go in between.
+  Future<void> _export() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    String message;
+    try {
+      final entries = await _log.readAll();
+      final profile = await UserProfileService().read();
+      if (entries.isEmpty && profile.core.isEmpty && profile.notes.isEmpty) {
+        message = 'Nothing to export yet.';
+      } else {
+        final now = DateTime.now();
+        final result = await saveTextFile(
+          exportFileName(now),
+          buildHistoryExport(
+            [for (final e in entries) e.toJson()],
+            profile.toJson(),
+            exportedAt: now,
+          ),
+        );
+        message = switch (result) {
+          'downloaded' => 'Download started. Check Downloads, and keep the file private.',
+          'shared' => 'Export finished. Keep the file private.',
+          'cancelled' => 'Export cancelled.',
+          'unsupported' =>
+            "This device can't save the file from the app. Try exporting on your computer.",
+          _ => 'Export failed ($result)',
+        };
+      }
+    } catch (e) {
+      message = 'Export failed: $e';
+    }
+    if (!mounted) return;
+    setState(() => _exporting = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
 
   /// Groups turns by drawer topic, ordered by which topic was most
   /// recently active.
@@ -47,7 +90,17 @@ class _HistoryScreenState extends State<HistoryScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Conversation History')),
+      appBar: AppBar(
+        title: const Text('History'),
+        actions: [
+          TextButton.icon(
+            onPressed: _exporting ? null : _export,
+            icon: const Icon(Icons.download),
+            label: const Text('Export'),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
       body: FutureBuilder<List<ConversationEntry>>(
         future: _entries,
         builder: (context, snapshot) {
